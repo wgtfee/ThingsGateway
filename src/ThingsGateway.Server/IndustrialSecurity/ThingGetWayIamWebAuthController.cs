@@ -212,9 +212,16 @@ form.addEventListener('submit', async (event) => {
                 iamUserId = me.Id
             });
 
+        // Read trusted session metadata from IAM; never parse an unvalidated JWT into a native cookie.
+        var session = await GetIamSessionAsync(token.AccessToken, cancellationToken).ConfigureAwait(false);
+        if(session is null || session.UserId!=me.Id || !Guid.TryParseExact(session.SessionId,"N",out _)
+            || session.CredentialVersion<=0 || session.ExpiresAt<=DateTimeOffset.UtcNow)
+            return SsoError("IAM 登录会话无法核验，请重新登录。");
         var platformClaims = new List<Claim>
         {
             new(IndustrialClaimTypes.GlobalUserId, me.Id),
+            new(IndustrialClaimTypes.SessionId, session.SessionId),
+            new(IndustrialClaimTypes.CredentialVersion, session.CredentialVersion.ToString(System.Globalization.CultureInfo.InvariantCulture)),
             new(IndustrialClaimTypes.IdentitySource, IdentitySource.Platform.ToString()),
             new(IndustrialClaimTypes.ProtectedPlatformAccessToken, token.AccessToken)
         };
@@ -304,6 +311,22 @@ fetch('/account/logout',{method:'POST',credentials:'include'}).catch(()=>{}).fin
             ? parsed
             : 3600;
         return new TokenExchangeResult(tokenElement.GetString()!, expiresIn);
+    }
+
+    private async Task<UserSessionSnapshot?> GetIamSessionAsync(string accessToken,CancellationToken cancellationToken)
+    {
+        using var http=_clients.CreateClient("Industrial.IAM.Session");
+        using var request=new HttpRequestMessage(HttpMethod.Get,InternalAuthority()+"/api/iam/me/session");
+        request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",accessToken);
+        using var timeout=CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            using var response = await http.SendAsync(request, timeout.Token).ConfigureAwait(false);
+            if(!response.IsSuccessStatusCode) return null;
+            return await response.Content.ReadFromJsonAsync<UserSessionSnapshot>(cancellationToken: timeout.Token).ConfigureAwait(false);
+        }
+        catch(Exception) when(!cancellationToken.IsCancellationRequested) {return null;}
     }
 
     private async Task<IamMe?> GetIamUserAsync(string accessToken, CancellationToken cancellationToken)

@@ -16,6 +16,7 @@ using System.Text.Encodings.Web;
 using System.Text.Unicode;
 using Industrial.Security.Abstractions;
 using Industrial.Security.AspNetCore;
+using Industrial.Security.SqlServer;
 using Industrial.Health;
 using ThingsGateway.Admin.Application;
 using ThingsGateway.Admin.Razor;
@@ -35,6 +36,7 @@ public class Startup : AppStartup
         // exposing the same Industrial.Security contract used by MOL/WCS.
         services.AddHttpContextAccessor();
         services.AddIndustrialSecurity(App.Configuration);
+        services.AddIndustrialSqlServerAuthorizationWatermarks(App.Configuration);
         services.AddScoped<ThingGetWayCurrentUser>();
         services.AddScoped<ICurrentUser>(sp => sp.GetRequiredService<ThingGetWayCurrentUser>());
         services.AddScoped<IIdentityProvider, ThingGetWayIdentityProvider>();
