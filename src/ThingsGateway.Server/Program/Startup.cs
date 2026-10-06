@@ -261,7 +261,7 @@ public class Startup : AppStartup
             services.AddCascadingAuthenticationState();
 #endif
             services.AddAuthorizationCore();
-            services.AddScoped<IAuthorizationHandler, BlazorServerAuthenticationHandler>();
+            services.AddScoped<IAuthorizationHandler, ThingGetWayPlatformAuthorizationHandler>();
             services.AddScoped<AuthenticationStateProvider, BlazorServerAuthenticationStateProvider>();
 
 
@@ -387,7 +387,8 @@ public class Startup : AppStartup
 
 
             app.MapControllers();
-            app.MapIndustrialSecurityCacheInvalidation();
+            app.MapIndustrialSecurityCacheInvalidation()
+                .WithMetadata(new ThingGetWayMachineNotificationEndpoint());
             app.MapIndustrialLocalUserManagementInfo();
             app.MapIndustrialEmergencyValidation();
             // V0.7.1: host/application health is independent from PLC/device
