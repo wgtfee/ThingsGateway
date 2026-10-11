@@ -184,16 +184,19 @@ public class Program
 
         if (!profile.Equals("IamPrepare", StringComparison.OrdinalIgnoreCase)
             && !profile.Equals("Shadow", StringComparison.OrdinalIgnoreCase)
+            && !profile.Equals("Federated", StringComparison.OrdinalIgnoreCase)
             && !profile.Equals("Centralized", StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException(
-                $"INDUSTRIAL_SECURITY_PROFILE only supports IamPrepare, Shadow, or Centralized; received '{profile}'.");
+                $"INDUSTRIAL_SECURITY_PROFILE only supports IamPrepare, Shadow, Federated, or Centralized; received '{profile}'.");
         }
 
         var canonical = profile.Equals("IamPrepare", StringComparison.OrdinalIgnoreCase)
             ? "IamPrepare"
             : profile.Equals("Shadow", StringComparison.OrdinalIgnoreCase)
                 ? "Shadow"
+                : profile.Equals("Federated", StringComparison.OrdinalIgnoreCase)
+                    ? "Federated"
                 : "Centralized";
 
         configuration.AddJsonFile($"appsettings.{canonical}.json", optional: false, reloadOnChange: true);

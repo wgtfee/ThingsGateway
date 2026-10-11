@@ -25,15 +25,15 @@ public sealed class ThingGetWayIamWebSsoStartup : AppStartup
         // The shared checker now supports protected native-cookie tokens and enforces
         // session validation plus versioned admission. Keep that default registration.
 
-        // In final Centralized mode the native cookie is still the Blazor business
-        // session, but its login challenge must start from IAM. Shadow intentionally
-        // keeps the original local login page available for side-by-side verification.
+        // IAM 负责登录入口，Local/Centralized 授权决定业务权限来源。
+        // Shadow 仍保留原生登录页用于迁移期间的并行验证。
         var webSsoEnabled = App.Configuration.GetValue<bool>("IndustrialIamWeb:Enabled");
-        var centralizedAuthorization = string.Equals(
-            App.Configuration["Security:Authorization:Mode"],
+        var centralizedAuthentication = string.Equals(
+            App.Configuration["Security:Authentication:Mode"],
             "Centralized",
             StringComparison.OrdinalIgnoreCase);
-        if (webSsoEnabled && centralizedAuthorization)
+        if (webSsoEnabled && centralizedAuthentication
+            && !App.Configuration.GetValue<bool>("Security:Central:ShadowCentralAuthorization"))
         {
             var basePath = App.Configuration["IndustrialIamWeb:ExternalBasePath"]?.Trim() ?? "/thinggateway";
             if (!basePath.StartsWith('/')) basePath = "/" + basePath;

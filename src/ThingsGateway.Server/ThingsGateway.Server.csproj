@@ -73,6 +73,7 @@
 		<Content Update="appsettings.IamPrepare.json" CopyToOutputDirectory="PreserveNewest" />
 		<Content Update="appsettings.Centralized.json" CopyToOutputDirectory="PreserveNewest" />
 		<Content Update="appsettings.Shadow.json" CopyToOutputDirectory="PreserveNewest" />
+		<Content Update="appsettings.Federated.json" CopyToOutputDirectory="PreserveNewest" />
 		<Content Update="wwwroot\**">
 			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
 		</Content>
