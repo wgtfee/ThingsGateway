@@ -1,0 +1,255 @@
+name: Isolated fixed-revision CI
+on:
+  push:
+    branches: ['ci/owner-isolated-20261231']
+permissions: {}
+jobs:
+  validation:
+    name: Fixed suite (${{ matrix.suite }})
+    if: github.repository == 'wgtfee/ThingsGateway' && github.actor == 'wgtfee' && github.triggering_actor == 'wgtfee' && github.event.created && !github.event.deleted && github.run_attempt == 1
+    runs-on: windows-2022
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [a, b]
+    env:
+      FIXED_SUITE: ${{ matrix.suite }}
+    steps:
+      - name: Preflight
+        shell: python
+        run: |
+          import os, sys
+          ready = os.environ.get("RUNNER_DEBUG","0") != "1" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+          print("READY=" + str(int(ready)))
+          sys.exit(0 if ready else 1)
+      - name: Prepare .NET
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: |
+            8.0.428
+            9.0.100
+          cache: false
+      - name: Materialize fixed inputs
+        shell: python
+        env:
+          FIXED_METADATA: ${{ secrets.PLATFORM_FIXED_CI_METADATA_20261231_R2 }}
+          APP_SIGN_KEY: ${{ secrets.PLATFORM_GITHUB_APP_PRIVATE_KEY }}
+          APP_ID: ${{ vars.PLATFORM_GITHUB_APP_CLIENT_ID }}
+        run: |
+          import base64, hashlib, json, os, pathlib, re, shutil, subprocess, sys, time, urllib.request, urllib.error
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "fixed-validation"
+          lease = root.parent / "fixed-validation-lease"
+          meta = os.environ.pop("FIXED_METADATA", "")
+          appkey = os.environ.pop("APP_SIGN_KEY", "")
+          appid = os.environ.pop("APP_ID", "")
+          ok = False
+          token = None
+          stage = 1
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl): return None
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+          def api(path, credential, method="GET", data=None):
+              req = urllib.request.Request("https://api.github.com" + path, method=method,
+                  headers={"Authorization":"Bearer " + credential,"Accept":"application/vnd.github+json",
+                           "X-GitHub-Api-Version":"2022-11-28","User-Agent":"fixed-validation","Content-Type":"application/json"},
+                  data=None if data is None else json.dumps(data).encode())
+              with opener.open(req,timeout=45) as resp: return resp.status, resp.read(1048576)
+          def unique(items):
+              d = {}
+              for key,val in items:
+                  if key in d: raise ValueError()
+                  d[key] = val
+              return d
+          def safe_path(path):
+              return type(path) is str and all(re.fullmatch(r"[A-Za-z0-9_.-]+", p) and p not in (".","..") and not p.endswith(".") for p in path.split("/"))
+          def child_env():
+              return {k:v for k,v in os.environ.items() if k.upper() in {
+                  "PATH","SYSTEMROOT","SYSTEMDRIVE","WINDIR","COMSPEC","PATHEXT","HOMEDRIVE","HOMEPATH","USERPROFILE",
+                  "LOCALAPPDATA","APPDATA","PROGRAMDATA","PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","PROCESSOR_ARCHITECTURE",
+                  "NUMBER_OF_PROCESSORS","COMPUTERNAME","USERNAME","USERDOMAIN","TEMP","TMP","DOTNET_ROOT","DOTNET_ROOT_X64"}}
+          def b64(raw):
+              return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+          def signed_jwt(pem, identity):
+              now = int(time.time())
+              message = b64(b'{"alg":"RS256","typ":"JWT"}') + "." + b64(json.dumps({"iat":now-60,"exp":now+540,"iss":identity},separators=(",",":")).encode())
+              script = '''
+          $ErrorActionPreference = 'Stop'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Security.Cryptography;
+          using System.Text;
+          public static class FixedSignature {
+              public static string Compute(string pem, string text) {
+                  using (var rsa = RSA.Create()) {
+                      rsa.ImportFromPem(pem);
+                      return Convert.ToBase64String(rsa.SignData(Encoding.ASCII.GetBytes(text), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+                  }
+              }
+          }
+          '@
+          [Console]::Write([FixedSignature]::Compute($env:APP_SIGN_KEY, [Console]::In.ReadToEnd()))
+          '''
+              powershell = shutil.which("pwsh.exe", path=child_env()["PATH"])
+              if not powershell: raise ValueError()
+              child = dict(child_env(),APP_SIGN_KEY=pem)
+              sig = subprocess.run([powershell,"-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",base64.b64encode(script.encode("utf-16le")).decode("ascii")],
+                  env=child,input=message.encode("ascii"),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout.strip()
+              return message + "." + b64(base64.b64decode(sig,validate=True))
+          try:
+              if os.environ.get("RUNNER_DEBUG","0") == "1" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted": raise ValueError()
+              if hashlib.sha256(meta.encode("utf-8")).hexdigest() != "841ca03f50ef202f91a42cab9ab33acf72eac0b78ec8d90c7054db2be7a806c3": raise ValueError()
+              manifest = json.loads(meta,object_pairs_hook=unique)
+              if set(manifest) != {"v","suites"} or type(manifest["v"]) is not int or manifest["v"] != 1 or set(manifest["suites"]) != {"a","b"}: raise ValueError()
+              suite = os.environ["FIXED_SUITE"]
+              spec = manifest["suites"][suite]
+              if set(spec) != {"repos","cwd","project","sdk","floor"} or type(spec["repos"]) is not list or len(spec["repos"]) != {"a":4,"b":2}[suite]: raise ValueError()
+              repos = spec["repos"]
+              names, paths = set(), set()
+              for row in repos:
+                  if type(row) is not list or len(row) != 3: raise ValueError()
+                  name, sha, rel = row
+                  if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in (".","..") or name.endswith(".") or not re.fullmatch(r"[0-9a-f]{40}",sha) or not safe_path(rel): raise ValueError()
+                  if name.lower() in names or rel.lower() in paths: raise ValueError()
+                  names.add(name.lower())
+                  paths.add(rel.lower())
+              if spec["cwd"] != repos[0][2] or not safe_path(spec["project"]) or not spec["project"].endswith(".csproj") or spec["sdk"] not in ("8.0.428","9.0.100") or type(spec["floor"]) is not int or not 1 <= spec["floor"] <= 100000: raise ValueError()
+              if not appkey or not re.fullmatch(r"[A-Za-z0-9]+",appid) or lease.exists(): raise ValueError()
+              root.mkdir()
+              stage = 2
+              jwt = signed_jwt(appkey,appid)
+              appkey = ""
+              status, body = api("/repos/wgtfee/" + repos[0][0] + "/installation", jwt)
+              installation = json.loads(body)
+              installation_id = installation["id"]
+              if status != 200 or type(installation_id) is not int or installation_id <= 0 or installation["account"]["login"].lower() != "wgtfee": raise ValueError()
+              stage = 3
+              status, body = api("/app/installations/" + str(installation_id) + "/access_tokens",jwt,"POST",
+                  {"repositories":[row[0] for row in repos],"permissions":{"contents":"read"}})
+              grant = json.loads(body)
+              token = grant["token"]
+              if type(token) is not str or not re.fullmatch(r"[A-Za-z0-9_.-]+",token): raise ValueError()
+              with lease.open("x",encoding="ascii") as f: f.write(token)
+              jwt = ""
+              body = b""
+              allowed = grant["permissions"]
+              if status != 201 or allowed.get("contents") != "read" or not set(allowed) <= {"contents","metadata"} or any(v != "read" for v in allowed.values()) or {r["name"].lower() for r in grant["repositories"]} != names: raise ValueError()
+              grant = None
+              stage = 4
+              header = "Authorization: Basic " + base64.b64encode(("x-access-token:" + token).encode()).decode("ascii")
+              git_env = dict(child_env(),GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_TERMINAL_PROMPT="0")
+              fetch_env = dict(git_env,GIT_CONFIG_COUNT="3",GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",GIT_CONFIG_VALUE_0=header,
+                  GIT_CONFIG_KEY_1="http.followRedirects",GIT_CONFIG_VALUE_1="false",GIT_CONFIG_KEY_2="credential.interactive",GIT_CONFIG_VALUE_2="never")
+              git_bin = shutil.which("git.exe",path=git_env["PATH"])
+              if not git_bin: raise ValueError()
+              def git(*args,cwd,auth=False):
+                  return subprocess.run([git_bin,*args],cwd=cwd,env=fetch_env if auth else git_env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+              for repo,sha,rel in repos:
+                  dest = root / rel
+                  dest.mkdir(parents=True)
+                  git("init","--quiet","--template=",cwd=dest)
+                  git("fetch","--quiet","--depth=1","--no-tags","--no-recurse-submodules","https://github.com/wgtfee/" + repo + ".git",sha,cwd=dest,auth=True)
+                  if git("rev-parse","FETCH_HEAD",cwd=dest).decode().strip() != sha: raise ValueError()
+                  git("-c","core.autocrlf=false","checkout","--quiet","--detach",sha,cwd=dest)
+                  if git("rev-parse","HEAD",cwd=dest).decode().strip() != sha: raise ValueError()
+              (root/"plan.json").write_text(json.dumps({k:spec[k] for k in ("cwd","project","sdk","floor")}),encoding="utf-8")
+              stage = 5
+              ok = True
+          except BaseException:
+              ok = False
+          finally:
+              appkey = ""
+              if token is not None:
+                  try:
+                      status,_ = api("/installation/token",token,"DELETE")
+                      if status != 204: raise ValueError()
+                      lease.unlink(missing_ok=True)
+                  except BaseException:
+                      ok = False
+          print(f"STAGE={stage} INPUTS_READY={int(ok)}")
+          sys.exit(0 if ok else 1)
+      - name: Reader cleanup gate
+        if: ${{ always() }}
+        shell: python
+        run: |
+          import os, pathlib, sys, urllib.request, urllib.error
+          lease = pathlib.Path(os.environ["RUNNER_TEMP"]) / "fixed-validation-lease"
+          ok = False
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl): return None
+          try:
+              if lease.exists():
+                  token = lease.read_text(encoding="ascii")
+                  req = urllib.request.Request("https://api.github.com/installation/token",method="DELETE",headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","User-Agent":"fixed-validation","X-GitHub-Api-Version":"2022-11-28"})
+                  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+                  try:
+                      with opener.open(req,timeout=45) as resp:
+                          if resp.status != 204: raise ValueError()
+                  except urllib.error.HTTPError as exc:
+                      if exc.code != 401: raise
+                  lease.unlink()
+              ok = not lease.exists()
+          except BaseException:
+              ok = False
+          print("CLEANUP=" + str(int(ok)))
+          sys.exit(0 if ok else 1)
+      - name: Run full target suite
+        shell: python
+        run: |
+          import json, os, pathlib, shutil, subprocess, sys, xml.etree.ElementTree as ET
+          ok = False
+          total = passed = failed = skipped = 0
+          stage = 1
+          try:
+              root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "fixed-validation"
+              if os.environ.get("RUNNER_DEBUG","0") == "1" or (root.parent/"fixed-validation-lease").exists(): raise ValueError()
+              plan = json.loads((root/"plan.json").read_text(encoding="utf-8"))
+              cwd = root / plan["cwd"]
+              project = str(cwd / plan["project"])
+              sdk,expected = plan["sdk"],plan["floor"]
+              (root/"global.json").write_text(json.dumps({"sdk":{"version":sdk,"rollForward":"disable"}}),encoding="utf-8")
+              child = {k:v for k,v in os.environ.items() if k.upper() in {
+                  "PATH","SYSTEMROOT","SYSTEMDRIVE","WINDIR","COMSPEC","PATHEXT","HOMEDRIVE","HOMEPATH","USERPROFILE",
+                  "LOCALAPPDATA","APPDATA","PROGRAMDATA","PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","PROCESSOR_ARCHITECTURE",
+                  "NUMBER_OF_PROCESSORS","COMPUTERNAME","USERNAME","USERDOMAIN","TEMP","TMP","DOTNET_ROOT","DOTNET_ROOT_X64"}}
+              child.update(DOTNET_NOLOGO="1",DOTNET_CLI_TELEMETRY_OPTOUT="1",DOTNET_CLI_USE_MSBUILD_SERVER="0",NUGET_PACKAGES=str(root/"packages"))
+              dotnet = shutil.which("dotnet.exe",path=child["PATH"])
+              if not dotnet: raise ValueError()
+              if subprocess.run([dotnet,"--version"],cwd=cwd,env=child,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout.decode().strip() != sdk: raise ValueError()
+              def invoke(args):
+                  return subprocess.run([dotnet,*args],cwd=cwd,env=child,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode
+              cfg = root/"nuget-ci.config"
+              cfg.write_text('<configuration><packageSources><clear/><add key="nuget.org" value="https://api.nuget.org/v3/index.json"/></packageSources></configuration>',encoding="utf-8")
+              stage = 2
+              if invoke(["restore",project,"--configfile",str(cfg),"--source","https://api.nuget.org/v3/index.json"]): raise ValueError()
+              stage = 3
+              out = root/"results"
+              out.mkdir()
+              rc = invoke(["test",project,"-c","Release","--no-restore","-p:GeneratePackageOnBuild=false","--results-directory",str(out),"--logger","trx;LogFileName=suite.trx"])
+              stage = 4
+              trx = ET.parse(out/"suite.trx").getroot()
+              summary = trx.find("{*}ResultSummary")
+              counts = summary.find("{*}Counters").attrib
+              total,passed,failed,skipped = [int(counts[k]) for k in ("total","passed","failed","notExecuted")]
+              if any(x<0 or x>1000000 for x in (total,passed,failed,skipped)): raise ValueError()
+              observed = trx.findall("{*}Results/{*}UnitTestResult")
+              ok = rc == 0 and summary.attrib["outcome"] == "Completed" and total == passed == expected == len(observed) and failed == skipped == 0 and all(x.get("outcome")=="Passed" for x in observed)
+              stage = 5
+          except BaseException:
+              ok = False
+          print(f"STAGE={stage} TESTS={total} PASSED={passed} FAILED={failed} SKIPPED={skipped} OK={int(ok)}")
+          sys.exit(0 if ok else 1)
+      - name: Discard ephemeral inputs and results
+        if: ${{ always() }}
+        shell: python
+        run: |
+          import os, pathlib, shutil, sys
+          ok = False
+          try:
+              root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "fixed-validation"
+              if root.exists(): shutil.rmtree(root)
+              ok = not root.exists() and not (root.parent/"fixed-validation-lease").exists()
+          except BaseException:
+              ok = False
+          print("DISCARDED=" + str(int(ok)))
+          sys.exit(0 if ok else 1)
