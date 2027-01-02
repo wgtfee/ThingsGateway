@@ -1,0 +1,327 @@
+name: Fixed validation
+on:
+  push:
+    branches: ['ci/owner-isolated-verified-check-20270102-i07']
+permissions: {}
+jobs:
+  validation:
+    name: Fixed check
+    if: github.repository == 'wgtfee/ThingsGateway' && github.actor == 'wgtfee' && github.triggering_actor == 'wgtfee' && github.event.created && !github.event.deleted && github.run_attempt == 1
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - name: Preflight
+        shell: python
+        run: |
+          import os, sys
+          ready = os.environ.get("RUNNER_DEBUG","0") != "1" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+          print("READY=" + str(int(ready)))
+          sys.exit(0 if ready else 1)
+      - name: Prepare .NET
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: |
+            8.0.428
+          cache: false
+      - name: Materialize fixed inputs
+        shell: python
+        env:
+          FIXED_METADATA: ${{ secrets.PLATFORM_FIXED_DB_METADATA_20270102_I07 }}
+          APP_SIGN_KEY: ${{ secrets.PLATFORM_GITHUB_APP_PRIVATE_KEY }}
+          APP_ID: ${{ vars.PLATFORM_GITHUB_APP_CLIENT_ID }}
+        run: |
+          import base64, hashlib, json, os, pathlib, re, shutil, subprocess, sys, time, urllib.request, urllib.error
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "fixed-validation"
+          lease = root.parent / "fixed-validation-lease"
+          meta = os.environ.pop("FIXED_METADATA", "")
+          appkey = os.environ.pop("APP_SIGN_KEY", "")
+          appid = os.environ.pop("APP_ID", "")
+          ok = False
+          token = None
+          stage = 1
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl): return None
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+          def api(path, credential, method="GET", data=None):
+              req = urllib.request.Request("https://api.github.com" + path, method=method,
+                  headers={"Authorization":"Bearer " + credential,"Accept":"application/vnd.github+json",
+                           "X-GitHub-Api-Version":"2022-11-28","User-Agent":"fixed-validation","Content-Type":"application/json"},
+                  data=None if data is None else json.dumps(data).encode())
+              with opener.open(req,timeout=45) as resp: return resp.status, resp.read(1048576)
+          def unique(items):
+              d = {}
+              for key,val in items:
+                  if key in d: raise ValueError()
+                  d[key] = val
+              return d
+          def safe_path(path):
+              return type(path) is str and all(re.fullmatch(r"[A-Za-z0-9_.-]+", p) and p not in (".","..") and not p.endswith(".") for p in path.split("/"))
+          def child_env():
+              return {k:v for k,v in os.environ.items() if k.upper() in {
+                  "PATH","SYSTEMROOT","SYSTEMDRIVE","WINDIR","COMSPEC","PATHEXT","HOMEDRIVE","HOMEPATH","USERPROFILE",
+                  "LOCALAPPDATA","APPDATA","PROGRAMDATA","PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","PROCESSOR_ARCHITECTURE",
+                  "NUMBER_OF_PROCESSORS","COMPUTERNAME","USERNAME","USERDOMAIN","TEMP","TMP","DOTNET_ROOT","DOTNET_ROOT_X64"}}
+          def b64(raw):
+              return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+          def signed_jwt(pem, identity):
+              now = int(time.time())
+              message = b64(b'{"alg":"RS256","typ":"JWT"}') + "." + b64(json.dumps({"iat":now-60,"exp":now+540,"iss":identity},separators=(",",":")).encode())
+              script = '''
+          $ErrorActionPreference = 'Stop'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Security.Cryptography;
+          using System.Text;
+          public static class FixedSignature {
+              public static string Compute(string pem, string text) {
+                  using (var rsa = RSA.Create()) {
+                      rsa.ImportFromPem(pem);
+                      return Convert.ToBase64String(rsa.SignData(Encoding.ASCII.GetBytes(text), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+                  }
+              }
+          }
+          '@
+          [Console]::Write([FixedSignature]::Compute($env:APP_SIGN_KEY, [Console]::In.ReadToEnd()))
+          '''
+              powershell = shutil.which("pwsh.exe", path=child_env()["PATH"])
+              if not powershell: raise ValueError()
+              child = dict(child_env(),APP_SIGN_KEY=pem)
+              sig = subprocess.run([powershell,"-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",base64.b64encode(script.encode("utf-16le")).decode("ascii")],
+                  env=child,input=message.encode("ascii"),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout.strip()
+              return message + "." + b64(base64.b64decode(sig,validate=True))
+          try:
+              if os.environ.get("RUNNER_DEBUG","0") == "1" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted": raise ValueError()
+              if hashlib.sha256(meta.encode("utf-8")).hexdigest() != "855ceec836ff1e7305a8acb878ce96b56e4ca1037791ec7d655407f5b08bbabf": raise ValueError()
+              spec = json.loads(meta,object_pairs_hook=unique)
+              if set(spec) != {"v","repos","cwd","fixture","dir","entry","files"} or type(spec["v"]) is not int or spec["v"] != 1: raise ValueError()
+              if type(spec["repos"]) is not list or len(spec["repos"]) != 4 or not re.fullmatch(r"[0-9a-f]{40}",spec["fixture"]): raise ValueError()
+              if not safe_path(spec["dir"]) or not safe_path(spec["entry"]) or "/" in spec["entry"] or not spec["entry"].endswith(".ps1"): raise ValueError()
+              files = spec["files"]
+              if type(files) is not list or not 1 <= len(files) <= 12 or not all(safe_path(f) and "/" not in f for f in files) or len({f.lower() for f in files}) != len(files) or spec["entry"] not in files: raise ValueError()
+              repos = spec["repos"]
+              names, paths = set(), set()
+              for row in repos:
+                  if type(row) is not list or len(row) != 3: raise ValueError()
+                  name, sha, rel = row
+                  if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in (".","..") or name.endswith(".") or not re.fullmatch(r"[0-9a-f]{40}",sha) or not safe_path(rel): raise ValueError()
+                  if name.lower() in names or rel.lower() in paths: raise ValueError()
+                  names.add(name.lower())
+                  paths.add(rel.lower())
+              if spec["cwd"] != repos[0][2] or spec["fixture"] in (r[1] for r in repos): raise ValueError()
+              if not appkey or not re.fullmatch(r"[A-Za-z0-9]+",appid) or lease.exists(): raise ValueError()
+              rid, n = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+              if not re.fullmatch(r"[1-9][0-9]{0,19}",rid) or n != "1" or root.parent.resolve(strict=True) != root.parent: raise ValueError()
+              root.mkdir()
+              with (root/".owned").open("x",encoding="ascii") as marker: marker.write(rid + ":" + n)
+              stage = 2
+              jwt = signed_jwt(appkey,appid)
+              appkey = ""
+              status, body = api("/repos/wgtfee/" + repos[0][0] + "/installation", jwt)
+              installation = json.loads(body)
+              installation_id = installation["id"]
+              if status != 200 or type(installation_id) is not int or installation_id <= 0 or installation["account"]["login"].lower() != "wgtfee": raise ValueError()
+              stage = 3
+              status, body = api("/app/installations/" + str(installation_id) + "/access_tokens",jwt,"POST",
+                  {"repositories":[row[0] for row in repos],"permissions":{"contents":"read"}})
+              grant = json.loads(body)
+              token = grant["token"]
+              if type(token) is not str or not re.fullmatch(r"[A-Za-z0-9_.-]+",token): raise ValueError()
+              with lease.open("x",encoding="ascii") as f: f.write(token)
+              jwt = ""
+              body = b""
+              allowed = grant["permissions"]
+              if status != 201 or allowed.get("contents") != "read" or not set(allowed) <= {"contents","metadata"} or any(v != "read" for v in allowed.values()) or {r["name"].lower() for r in grant["repositories"]} != names: raise ValueError()
+              grant = None
+              stage = 4
+              header = "Authorization: Basic " + base64.b64encode(("x-access-token:" + token).encode()).decode("ascii")
+              git_env = dict(child_env(),GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_TERMINAL_PROMPT="0")
+              fetch_env = dict(git_env,GIT_CONFIG_COUNT="3",GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",GIT_CONFIG_VALUE_0=header,
+                  GIT_CONFIG_KEY_1="http.followRedirects",GIT_CONFIG_VALUE_1="false",GIT_CONFIG_KEY_2="credential.interactive",GIT_CONFIG_VALUE_2="never")
+              git_bin = shutil.which("git.exe",path=git_env["PATH"])
+              if not git_bin: raise ValueError()
+              def git(*args,cwd,auth=False):
+                  return subprocess.run([git_bin,*args],cwd=cwd,env=fetch_env if auth else git_env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+              for repo,sha,rel in repos:
+                  dest = root / rel
+                  dest.mkdir(parents=True)
+                  git("init","--quiet","--template=",cwd=dest)
+                  git("fetch","--quiet","--depth=1","--no-tags","--no-recurse-submodules","https://github.com/wgtfee/" + repo + ".git",sha,cwd=dest,auth=True)
+                  if git("rev-parse","FETCH_HEAD",cwd=dest).decode().strip() != sha: raise ValueError()
+                  git("-c","core.autocrlf=false","checkout","--quiet","--detach",sha,cwd=dest)
+                  if git("rev-parse","HEAD",cwd=dest).decode().strip() != sha: raise ValueError()
+              name, base, _ = repos[0]
+              fixture, entry = spec["fixture"], spec["entry"]
+              product = root / repos[0][2]
+              git("fetch","--quiet","--depth=1","--no-tags","--no-recurse-submodules","https://github.com/wgtfee/" + name + ".git",fixture,cwd=product,auth=True)
+              if git("rev-parse","FETCH_HEAD",cwd=product).decode().strip() != fixture: raise ValueError()
+              hdr = git("cat-file","-p",fixture,cwd=product).split(b"\n\n",1)[0].splitlines()
+              if [x for x in hdr if x.startswith(b"parent ")] != [("parent " + base).encode()]: raise ValueError()
+              scope = spec["dir"] + "/"
+              names = git("diff","--no-renames","--name-only","-z",base,fixture,cwd=product).split(b"\0")
+              if names.pop() != b"" or sorted(x.decode() for x in names) != sorted(scope + f for f in spec["files"]): raise ValueError()
+              entries = git("ls-tree","-rz",fixture,"--",spec["dir"],cwd=product).split(b"\0")
+              if entries.pop() != b"" or len(entries) != len(spec["files"]): raise ValueError()
+              path = root / "suite"
+              path.mkdir()
+              for row in entries:
+                  info, fn = row.split(b"\t",1)
+                  mode,kind,sha = info.split(b" ")
+                  name = fn.decode().removeprefix(scope)
+                  if name not in spec["files"] or not fn.decode().startswith(scope) or kind != b"blob" or mode not in (b"100644",b"100755"): raise ValueError()
+                  content = git("cat-file","blob",sha.decode(),cwd=product)
+                  if len(content)>2**20: raise ValueError()
+                  with (path/name).open("xb") as f: f.write(content)
+              if git("rev-parse","HEAD",cwd=product).decode().strip() != base or git("status","--porcelain=v1","--untracked-files=normal",cwd=product): raise ValueError()
+              (root/"plan.json").write_text(json.dumps({"cwd":spec["cwd"],"entry":entry}),encoding="utf-8")
+              stage = 5
+              ok = True
+          except BaseException:
+              ok = False
+          finally:
+              appkey = ""
+              if token is not None:
+                  try:
+                      status,_ = api("/installation/token",token,"DELETE")
+                      if status != 204: raise ValueError()
+                      lease.unlink(missing_ok=True)
+                  except BaseException:
+                      ok = False
+          print(f"STAGE={stage} INPUTS_READY={int(ok)}")
+          sys.exit(0 if ok else 1)
+      - name: Reader cleanup gate
+        if: ${{ always() }}
+        shell: python
+        run: |
+          import os, pathlib, sys, urllib.request, urllib.error
+          lease = pathlib.Path(os.environ["RUNNER_TEMP"]) / "fixed-validation-lease"
+          ok = False
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl): return None
+          try:
+              if lease.exists():
+                  token = lease.read_text(encoding="ascii")
+                  req = urllib.request.Request("https://api.github.com/installation/token",method="DELETE",headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","User-Agent":"fixed-validation","X-GitHub-Api-Version":"2022-11-28"})
+                  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+                  try:
+                      with opener.open(req,timeout=45) as resp:
+                          if resp.status != 204: raise ValueError()
+                  except urllib.error.HTTPError as exc:
+                      if exc.code != 401: raise
+                  lease.unlink()
+              ok = not lease.exists()
+          except BaseException:
+              ok = False
+          print("CLEANUP=" + str(int(ok)))
+          sys.exit(0 if ok else 1)
+      - name: Execute fixed check
+        shell: python
+        run: |
+          import json, os, pathlib, re, shutil, subprocess, sys
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "fixed-validation"
+          ok = False
+          stage = preflight = handshake = migrations = cleanup = 0
+          outcome = 99
+          passed = perf = 0
+          measurements = []
+          try:
+              if os.environ.get("RUNNER_DEBUG","0") == "1" or os.environ["RUNNER_ENVIRONMENT"] != "github-hosted" or (root.parent/"fixed-validation-lease").exists(): raise ValueError()
+              rid, n = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+              if not re.fullmatch(r"[1-9][0-9]{0,19}",rid) or n != "1" or (root/".owned").read_text(encoding="ascii") != rid + ":" + n: raise ValueError()
+              plan = json.loads((root/"plan.json").read_text(encoding="utf-8"))
+              cwd,entry,result = root / plan["cwd"], root / "suite" / plan["entry"], root/"result.json"
+              if not entry.is_file() or result.exists(): raise ValueError()
+              child = {k:v for k,v in os.environ.items() if k.upper() in {
+                  "PATH","SYSTEMROOT","SYSTEMDRIVE","WINDIR","COMSPEC","PATHEXT","HOMEDRIVE","HOMEPATH","USERPROFILE",
+                  "LOCALAPPDATA","APPDATA","PROGRAMDATA","PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","PROCESSOR_ARCHITECTURE",
+                  "NUMBER_OF_PROCESSORS","COMPUTERNAME","USERNAME","USERDOMAIN","DOTNET_ROOT","DOTNET_ROOT_X64",
+                  "GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT","RUNNER_TEMP","RUNNER_ENVIRONMENT","RUNNER_OS","GITHUB_ACTIONS","CI"}}
+              tmp = root / "process-temp"
+              tmp.mkdir()
+              child.update(TEMP=str(tmp),TMP=str(tmp),DOTNET_NOLOGO="1",DOTNET_CLI_TELEMETRY_OPTOUT="1",DOTNET_CLI_USE_MSBUILD_SERVER="0",
+                  DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER="1",MSBUILDDISABLENODEREUSE="1",UseSharedCompilation="false",
+                  GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_TERMINAL_PROMPT="0")
+              ps = shutil.which("pwsh.exe",path=child["PATH"])
+              if not ps: raise ValueError()
+              rc = subprocess.run([ps,"-NoLogo","-NoProfile","-NonInteractive","-File",str(entry),"-ProductRoot",str(cwd),"-ResultFile",str(result)],
+                  cwd=root,env=child,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode
+              if result.stat().st_size > 8192: raise ValueError()
+              def unique(items):
+                  d = dict(items)
+                  if len(items) != len(d): raise ValueError()
+                  return d
+              values = json.loads(result.read_text(encoding="utf-8"),object_pairs_hook=unique)
+              required={"stage","preflight","handshake","migrations","outcome","cleanup","passed","perf","metrics"}
+              if set(values)!=required or any(type(values[k]) is not int for k in required-{"metrics"}):raise ValueError()
+              a,p,b,c,d,e,f,g=(values[k] for k in ("stage","preflight","handshake","migrations","outcome","cleanup","passed","perf"))
+              if not (0<=a<=5 and 0<=p<=14 and (a==0 or p==14) and b in (0,1) and 0<=c<=11 and d in (0,2,20,99) and e in (0,1) and f in (0,8) and g in (0,1)):raise ValueError()
+              rows=values["metrics"]
+              if type(rows) is not list or len(rows)!=(3 if f==8 else 0) or (f==0 and g!=0):raise ValueError()
+              metric_names={"Collation","N","Samples","OldQ","NewQ","OldReads","NewReads","OldP95Us","NewP95Us","OldP50Us","NewP50Us"}
+              actual=set()
+              all_perf=1
+              for m in rows:
+                  if type(m) is not dict or set(m)!=metric_names or any(type(i) is not int or not 0<i<10**10 for i in m.values()):raise ValueError()
+                  x,n=m["Collation"],m["N"]
+                  if x!=1 or n not in (2,8,32) or (x,n) in actual or m["Samples"]!=24 or m["OldQ"]!=n or m["NewQ"]!=1:raise ValueError()
+                  actual.add((x,n))
+                  if m["OldP95Us"]<m["OldP50Us"] or m["NewP95Us"]<m["NewP50Us"]:raise ValueError()
+                  if m["NewP95Us"]>max(m["OldP95Us"]*1.10,m["OldP95Us"]+5000) or m["NewReads"]>m["OldReads"]*1.10:all_perf=0
+              if f==8 and (actual!={(1,n) for n in (2,8,32)} or all_perf!=g):raise ValueError()
+              stage,preflight,handshake,migrations,outcome,cleanup,passed,perf,measurements=a,p,b,c,d,e,f,g,rows
+              ok=(stage,preflight,handshake,migrations,outcome,cleanup,passed,perf,rc)==(5,14,1,11,0,1,8,1,0)
+          except BaseException:
+              ok = False
+          print(f"STAGE={stage} PRE={preflight} CHECK_1={handshake} COUNT={migrations} RESULT={outcome} CLEAN={cleanup} TESTS={passed} PERF={perf} OK={int(ok)}")
+          for m in measurements:
+              print("METRIC=" + ",".join(str(m[k]) for k in ("Collation","N","Samples","OldQ","NewQ","OldReads","NewReads","OldP50Us","NewP50Us","OldP95Us","NewP95Us")))
+          sys.exit(0 if ok else 1)
+      - name: Discard ephemeral inputs and results
+        if: ${{ always() }}
+        shell: python
+        run: |
+          import os, pathlib, stat, sys, time
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "fixed-validation"
+          lease = root.parent / "fixed-validation-lease"
+          ok = False
+          def reparse(s): return getattr(s,"st_file_attributes",0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+          def isdir(s): return stat.S_ISDIR(s.st_mode) or getattr(s,"st_file_attributes",0) & stat.FILE_ATTRIBUTE_DIRECTORY
+          def remove(p,anchor):
+              if anchor not in p.parents: raise ValueError()
+              st = p.lstat()
+              if reparse(st):
+                  (os.rmdir if isdir(st) else os.unlink)(p)
+                  return
+              if p.resolve(strict=True) != p: raise ValueError()
+              directory = isdir(st)
+              if directory:
+                  with os.scandir(p) as entries: children = [p / e.name for e in entries]
+                  for child in children: remove(child,anchor)
+              op = os.rmdir if directory else os.unlink
+              try:
+                  op(p)
+              except PermissionError:
+                  if not st.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY or (not directory and st.st_nlink != 1): raise
+                  os.chmod(p,stat.S_IWRITE | stat.S_IREAD)
+                  op(p)
+          try:
+              anchor = root.parent.resolve(strict=True)
+              if root.parent != anchor or reparse(root.parent.lstat()) or root != anchor / "fixed-validation": raise ValueError()
+              if os.path.lexists(root):
+                  marker = root / ".owned"
+                  if reparse(root.lstat()) or root.resolve(strict=True) != root or reparse(marker.lstat()) or not marker.is_file(): raise ValueError()
+                  if marker.read_text(encoding="ascii") != os.environ["GITHUB_RUN_ID"] + ":" + os.environ["GITHUB_RUN_ATTEMPT"]: raise ValueError()
+                  for attempt in range(6):
+                      try:
+                          with os.scandir(root) as entries: children = [root / e.name for e in entries if e.name != ".owned"]
+                          for child in children: remove(child,root)
+                          break
+                      except OSError:
+                          if attempt == 5: raise
+                          time.sleep(min(0.25 * (2 ** attempt),3))
+                  marker.unlink()
+                  root.rmdir()
+              ok = not os.path.lexists(root) and not os.path.lexists(lease)
+          except BaseException:
+              ok = False
+          print("DISCARDED=" + str(int(ok)))
+          sys.exit(0 if ok else 1)
